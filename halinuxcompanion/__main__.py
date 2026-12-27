@@ -79,6 +79,9 @@ async def main():
         exit(1)
 
     api.process_registration_data(reg_data)
+    # A reused registration still has the app_data from when it was made, such
+    # as a push_url for an IP address this device no longer has.
+    await companion.update_registration(api)
 
     # If sensors can't be registered exit immidiately, nothing to do.
     if not await sensor_manager.register_sensors():

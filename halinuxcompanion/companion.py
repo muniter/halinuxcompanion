@@ -204,6 +204,44 @@ class Companion:
             "app_data": self.app_data,
         }
 
+    def update_registration_payload(self) -> dict:
+        """The update_registration webhook body, carrying what may have changed.
+
+        Registration is kept on disk and reused, so without this Home Assistant
+        keeps whatever app_data it was first given, including a push_url for
+        an address this device may no longer have.
+        """
+        return {
+            "type": "update_registration",
+            "data": {
+                "app_data": self.app_data,
+                "app_version": self.app_version,
+                "device_name": self.device_name,
+                "manufacturer": self.manufacturer,
+                "model": self.model,
+                "os_version": self.os_version,
+            },
+        }
+
+    async def update_registration(self, api: "API") -> bool:
+        """Send the current registration details to Home Assistant.
+
+        Failing is not fatal: the device stays registered, only with stale
+        details, so this logs and carries on.
+        """
+        try:
+            res = await api.webhook_post(
+                "update_registration", data=json.dumps(self.update_registration_payload()))
+        except Exception as e:
+            logger.error("Failed to update registration: %s", e)
+            return False
+
+        if res.status != 200:
+            logger.error("Failed to update registration, status code %s", res.status)
+            return False
+        logger.info("Registration updated, app_data:%s", self.app_data)
+        return True
+
     async def check_registration(self, api: "API", data: dict) -> bool:
         """
         Check if the current registration is still valid
