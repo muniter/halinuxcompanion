@@ -1,5 +1,6 @@
 from halinuxcompanion.api import API, Server
 from halinuxcompanion.dbus import Dbus
+from halinuxcompanion.location import Location
 from halinuxcompanion.notifier import Notifier
 from halinuxcompanion.companion import Companion
 from halinuxcompanion.sensor import Sensor, SensorManager
@@ -78,6 +79,9 @@ async def main():
         exit(1)
 
     api.process_registration_data(reg_data)
+    # A reused registration still has the app_data from when it was made, such
+    # as a push_url for an IP address this device no longer has.
+    await companion.update_registration(api)
 
     # If sensors can't be registered exit immidiately, nothing to do.
     if not await sensor_manager.register_sensors():
@@ -92,6 +96,11 @@ async def main():
         notifier = Notifier()
         await notifier.init(bus, api, server, companion)
         await server.start()
+
+    # Location reporting, creates a device_tracker in Home Assistant
+    location = Location(api, companion)
+    if await location.init():
+        asyncio.create_task(location.heartbeat_task())
 
     interval = companion.refresh_interval
     # Loop forever updating sensors.
