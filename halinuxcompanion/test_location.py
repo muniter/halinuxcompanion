@@ -242,3 +242,122 @@ def test_heartbeat_can_be_disabled():
 def test_disabled_location_does_not_start_a_heartbeat():
     location = make(location_enabled=False)
     run(asyncio.wait_for(location.heartbeat_task(), timeout=1))
+
+
+GEOCLUE = "org.freedesktop.GeoClue2"
+
+
+class FakeClient:
+    """Stands in for a GeoClue client proxy, tracking its signal handler."""
+
+    def __init__(self):
+        self.handlers = []
+
+    def on_location_updated(self, fn):
+        self.handlers.append(fn)
+
+    def off_location_updated(self, fn):
+        if fn in self.handlers:
+            self.handlers.remove(fn)
+
+
+def fake_start(location: Location, results: list) -> list:
+    """Replace start_client with one that succeeds or fails per results.
+
+    Returns the list of clients handed out, one per successful attempt.
+    """
+    clients: list = []
+    outcomes = iter(results)
+
+    async def start_client():
+        location.drop_client()
+        if next(outcomes, True):
+            location.client = FakeClient()
+            clients.append(location.client)
+            return True
+        return False
+
+    location.start_client = start_client
+    return clients
+
+
+def no_delays(monkeypatch):
+    import halinuxcompanion.location as module
+    monkeypatch.setattr(module, "RECONNECT_DELAYS", (0,))
+
+
+def test_geoclue_going_away_gets_a_new_client(monkeypatch):
+    no_delays(monkeypatch)
+    location = make()
+    old = FakeClient()
+    location.client = old
+    old.on_location_updated(location.on_location_updated)
+    # GeoClue may still be on its way back, so the first attempt fails.
+    clients = fake_start(location, [False, True])
+
+    async def restart():
+        location.on_name_owner_changed(GEOCLUE, ":1.148", "")
+        await asyncio.wait_for(location.reconnect_task, timeout=1)
+
+    run(restart())
+
+    assert len(clients) == 1
+    assert location.client is clients[0]
+    # Nothing left listening on a client that no longer exists.
+    assert old.handlers == []
+
+
+def test_other_bus_names_are_ignored():
+    location = make()
+    client = FakeClient()
+    location.client = client
+
+    location.on_name_owner_changed("org.freedesktop.NetworkManager", ":1.5", "")
+
+    assert location.client is client
+    assert location.reconnect_task is None
+
+
+def test_geoclue_starting_because_of_a_connect_in_progress_is_left_alone():
+    location = make()
+    location.connecting = True
+
+    location.on_name_owner_changed(GEOCLUE, "", ":1.200")
+
+    assert location.reconnect_task is None
+
+
+def test_geoclue_coming_back_while_waiting_retries_at_once(monkeypatch):
+    import halinuxcompanion.location as module
+    # A wait long enough that only an immediate attempt can finish in time.
+    monkeypatch.setattr(module, "RECONNECT_DELAYS", (60,))
+    location = make()
+    clients = fake_start(location, [True])
+
+    async def come_back():
+        location.schedule_reconnect()
+        location.on_name_owner_changed(GEOCLUE, "", ":1.200")
+        await asyncio.wait_for(location.reconnect_task, timeout=1)
+
+    run(come_back())
+
+    assert location.client is clients[0]
+
+
+def test_heartbeat_reports_nothing_without_a_client():
+    location = make(location_heartbeat=0.01)
+    sent = collect(location)
+
+    async def read_location(path):
+        raise AssertionError("there is no client to read from")
+
+    location.read_location = read_location
+
+    async def beat_once():
+        task = asyncio.ensure_future(location.heartbeat_task())
+        await asyncio.sleep(0.1)
+        task.cancel()
+
+    run(beat_once())
+
+    assert sent == []

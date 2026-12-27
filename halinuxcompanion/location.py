@@ -6,6 +6,7 @@ from dbus_next import BusType
 from aiohttp import ClientError
 from typing import NamedTuple, Optional
 import asyncio
+import itertools
 import json
 import logging
 import time
@@ -17,6 +18,16 @@ GEOCLUE_MANAGER_PATH = "/org/freedesktop/GeoClue2/Manager"
 GEOCLUE_MANAGER_IFACE = "org.freedesktop.GeoClue2.Manager"
 GEOCLUE_CLIENT_IFACE = "org.freedesktop.GeoClue2.Client"
 GEOCLUE_LOCATION_IFACE = "org.freedesktop.GeoClue2.Location"
+
+DBUS_BUS = "org.freedesktop.DBus"
+DBUS_PATH = "/org/freedesktop/DBus"
+DBUS_IFACE = "org.freedesktop.DBus"
+
+# Seconds to wait before each attempt to get a client back after GeoClue goes
+# away, the last repeating. GeoClue is bus activated, so the attempt itself
+# starts it again; the first wait gives a dying instance time to release the
+# bus name.
+RECONNECT_DELAYS = (2, 5, 15, 60, 300)
 
 # GClueAccuracyLevel. EXACT is the only level that engages a GNSS source; the
 # lower levels rely on wifi/cell lookups which are unavailable in some regions,
@@ -45,7 +56,8 @@ class Location:
 
     api: API
     bus: MessageBus
-    client: ProxyInterface
+    # None while there is no GeoClue client, e.g. after GeoClue restarted.
+    client: Optional[ProxyInterface]
     enabled: bool
     desktop_id: str
     distance_threshold: int
@@ -65,36 +77,67 @@ class Location:
         self.max_accuracy = companion.location_max_accuracy
         self.max_age = companion.location_max_age
         self.last_sent = 0.0
+        self.client = None
+        self.connecting = False
+        self.reconnect_task: Optional[asyncio.Task] = None
 
     async def init(self) -> bool:
-        """Create a GeoClue client and start receiving position updates."""
+        """Connect to the system bus and start receiving position updates.
+
+        Returns True once the bus is up, even if no GeoClue client could be
+        made yet: GeoClue may be restarting, and the client is retried until
+        it comes back.
+        """
         if not self.enabled:
             return False
 
         try:
             self.bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+            introspection = await self.bus.introspect(DBUS_BUS, DBUS_PATH)
+            dbus = self.bus.get_proxy_object(DBUS_BUS, DBUS_PATH, introspection)
+            dbus.get_interface(DBUS_IFACE).on_name_owner_changed(self.on_name_owner_changed)
+        except Exception as e:
+            logger.error("Location reporting unavailable, cannot use the system bus: %s", e)
+            return False
+
+        if not await self.start_client():
+            self.schedule_reconnect()
+        return True
+
+    async def start_client(self) -> bool:
+        """Create a GeoClue client and start it, replacing any previous one."""
+        self.drop_client()
+        self.connecting = True
+        client = None
+        try:
             introspection = await self.bus.introspect(GEOCLUE_BUS, GEOCLUE_MANAGER_PATH)
             manager = self.bus.get_proxy_object(GEOCLUE_BUS, GEOCLUE_MANAGER_PATH, introspection)
             manager_iface = manager.get_interface(GEOCLUE_MANAGER_IFACE)
             client_path = await manager_iface.call_get_client()
 
             introspection = await self.bus.introspect(GEOCLUE_BUS, client_path)
-            client = self.bus.get_proxy_object(GEOCLUE_BUS, client_path, introspection)
-            self.client = client.get_interface(GEOCLUE_CLIENT_IFACE)
+            proxy = self.bus.get_proxy_object(GEOCLUE_BUS, client_path, introspection)
+            client = proxy.get_interface(GEOCLUE_CLIENT_IFACE)
 
             # The agent authorizes by desktop id, so it has to match an installed
             # .desktop file, otherwise the client starts but never receives a fix.
-            await self.client.set_desktop_id(self.desktop_id)
-            await self.client.set_requested_accuracy_level(ACCURACY_EXACT)
-            await self.client.set_distance_threshold(self.distance_threshold)
+            await client.set_desktop_id(self.desktop_id)
+            await client.set_requested_accuracy_level(ACCURACY_EXACT)
+            await client.set_distance_threshold(self.distance_threshold)
             if self.time_threshold > 0:
-                await self.client.set_time_threshold(self.time_threshold)
+                await client.set_time_threshold(self.time_threshold)
 
-            self.client.on_location_updated(self.on_location_updated)
-            await self.client.call_start()
+            client.on_location_updated(self.on_location_updated)
+            await client.call_start()
+            self.client = client
         except Exception as e:
-            logger.error("Location reporting unavailable, is geoclue running? %s", e)
+            logger.error("Could not start a GeoClue client, is geoclue running? %s", e)
             return False
+        finally:
+            self.connecting = False
+            # Also reached when a retry is cancelled part way through.
+            if client is not None and self.client is not client:
+                client.off_location_updated(self.on_location_updated)
 
         logger.info(
             "Location reporting started, desktop_id:%s distance_threshold:%sm "
@@ -102,6 +145,46 @@ class Location:
             self.desktop_id, self.distance_threshold, self.time_threshold,
             self.heartbeat, self.max_accuracy, self.max_age)
         return True
+
+    def drop_client(self) -> None:
+        """Forget the current client, which is gone along with its GeoClue."""
+        if self.client is not None:
+            self.client.off_location_updated(self.on_location_updated)
+            self.client = None
+
+    def on_name_owner_changed(self, name: str, old_owner: str, new_owner: str) -> None:
+        """Bus signal handler, gets a new client when GeoClue restarts.
+
+        A client belongs to the GeoClue instance that made it, and nothing
+        tells the companion when that instance exits, so without this the
+        device_tracker would go quiet until the companion was restarted.
+        """
+        if name != GEOCLUE_BUS:
+            return
+
+        if old_owner:
+            if self.client is not None:
+                logger.warning("GeoClue went away, getting a new client")
+            self.drop_client()
+            self.schedule_reconnect()
+        elif new_owner and self.client is None and not self.connecting:
+            # Something else started GeoClue while this was waiting to retry.
+            # A start in progress causes this signal itself, so leave it be.
+            logger.info("GeoClue is back, getting a new client")
+            self.schedule_reconnect(immediately=True)
+
+    def schedule_reconnect(self, immediately: bool = False) -> None:
+        """(Re)start the retry loop, so only one is ever running."""
+        if self.reconnect_task is not None and not self.reconnect_task.done():
+            self.reconnect_task.cancel()
+        self.reconnect_task = asyncio.create_task(self.reconnect(immediately))
+
+    async def reconnect(self, immediately: bool = False) -> None:
+        for attempt in itertools.count():
+            if attempt > 0 or not immediately:
+                await asyncio.sleep(RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS) - 1)])
+            if await self.start_client():
+                return
 
     def on_location_updated(self, old_path: str, new_path: str) -> None:
         """GeoClue signal handler, schedules the update since it cannot await."""
@@ -215,6 +298,9 @@ class Location:
 
     async def current_location_path(self) -> Optional[str]:
         """The client's current fix, or None when it has none to give."""
+        if self.client is None:
+            logger.info("No GeoClue client, waiting for geoclue to come back")
+            return None
         try:
             path = await self.client.get_location()
         except Exception as e:
