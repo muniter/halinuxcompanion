@@ -6,6 +6,7 @@ import asyncio
 from aiohttp.web import Response, json_response
 from aiohttp import ClientError
 from dbus_next.aio import ProxyInterface
+from dbus_next.errors import DBusError
 from dbus_next.signature import Variant
 from importlib.resources import files
 from collections import OrderedDict
@@ -140,6 +141,16 @@ class Notifier:
                 self.push_token,
             )
             return json_response(body=RESPONSES["invalid_token"], status=400)
+
+        # Home Assistant uses this message as a command, not as notification
+        # content. Close the known notification by tag instead of displaying a
+        # replacement for 1 ms (some daemons ignore that timeout).
+        if notification.get("message") == "clear_notification":
+            data = notification.get("data")
+            tag = data.get("tag") if isinstance(data, dict) else None
+            if isinstance(tag, str) and tag:
+                asyncio.create_task(self.dbus_clear_tag(tag))
+            return json_response(body=RESPONSES["ok"], status=201)
 
         # Transform the notification to the format dbus uses
         notification = self.notification_transform(notification)
@@ -281,12 +292,6 @@ class Notifier:
             # Using the notification tag, check if it should replace an existing notification
             replace_id = self.tagtoid.get(tag, 0)
 
-            # Dismiss/clear notification
-            if notification["message"] == "clear_notification":
-                logger.info("Clearing notification: %s", notification)
-                # Replace the notification and hide it in 1 millisecond, workaround for dbus notifications
-                timeout = 1
-
         notification.update(
             {
                 "title": notification.get("title", HA),
@@ -301,6 +306,21 @@ class Notifier:
         logger.debug("Converted notification: %s", notification)
 
         return notification
+
+    async def dbus_clear_tag(self, tag: str) -> None:
+        notification_id = self.tagtoid.get(tag)
+        if notification_id is None:
+            return
+
+        try:
+            await self.interface.call_close_notification(notification_id)
+        except DBusError as error:
+            logger.warning("Could not close notification id:%s: %s", notification_id, error)
+            return
+
+        # Don't remove a newer notification with the same tag.
+        if self.tagtoid.get(tag) == notification_id:
+            self.tagtoid.pop(tag)
 
     async def dbus_notify(self, notification: dict) -> None:
         """Function to send a native dbus notification.
@@ -392,6 +412,10 @@ class Notifier:
         )
         notification = self.history.get(id, {})
         if notification:
+            # D-Bus invalidates an ID when NotificationClosed is emitted.
+            tag = notification.get("data", {}).get("tag")
+            if tag and self.tagtoid.get(tag) == id:
+                self.tagtoid.pop(tag)
             asyncio.create_task(
                 self.ha_event_trigger(event="closed", notification=notification)
             )
